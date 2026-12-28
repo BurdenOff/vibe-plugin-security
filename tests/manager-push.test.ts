@@ -199,14 +199,27 @@ describe("BOFF-36441: runs whose push failed are pushed again", () => {
     await manager.stop();
   });
 
-  it("stops a pass at the first failure and treats a GraphQL error as not pushed", async () => {
-    const { manager, internal, calls } = await setup(() => "graphql-error");
+  it("stops a pass at the first failed request", async () => {
+    const { manager, internal, calls } = await setup(() => "throw");
     calls.length = 0;
     manager.store.insertRun(run("run-a", "succeeded"));
     manager.store.insertRun(run("run-b", "failed"));
     await internal.retryUnpushed();
     expect(calls).toHaveLength(1);
     expect(manager.store.listUnpushedRuns()).toHaveLength(2);
+    await manager.stop();
+  });
+
+  it("keeps a run the service rejects unpushed and goes on with the next one", async () => {
+    const { manager, internal, calls } = await setup((runId) =>
+      runId === "run-a" ? "graphql-error" : "ok",
+    );
+    calls.length = 0;
+    manager.store.insertRun(run("run-a", "succeeded"));
+    manager.store.insertRun(run("run-b", "failed"));
+    await internal.retryUnpushed();
+    expect(calls).toEqual(["run-a", "run-b"]);
+    expect(manager.store.listUnpushedRuns().map((r) => r.runId)).toEqual(["run-a"]);
     await manager.stop();
   });
 

@@ -497,9 +497,12 @@ export class SecurityManager {
   }
 
   /**
-   * Push every finished run whose push failed. One pass at a time; a pass
-   * stops at the first failure, since the cause (service down, permission
-   * missing) is almost always shared, and the next pass tries again.
+   * Push every finished run whose push failed. One pass at a time. A
+   * request that fails (service unreachable, the gateway refusing the agent)
+   * ends the pass, since every later run would fail the same way; a run the
+   * service answers with GraphQL errors (for example its vibe was deleted)
+   * stays unpushed and the pass goes on with the next run, so one rejected
+   * run never holds up the others.
    */
   private async retryUnpushed(options: { includeActive?: boolean } = {}): Promise<void> {
     if (this.retrying || !this.host?.workspaceQuery) return;
@@ -510,11 +513,15 @@ export class SecurityManager {
         .filter((run) => options.includeActive === true || !ACTIVE_STATUSES.has(run.status));
       for (const run of unpushed) {
         this.log.info?.(`retrying push for unpushed run ${run.runId}`);
+        let outcome: "pushed" | "rejected";
         try {
-          await this.pushStoredRun(run);
+          outcome = await this.pushStoredRun(run);
         } catch (err) {
           this.log.warn?.(`retry push failed for ${run.runId}`, { error: String(err) });
           return;
+        }
+        if (outcome === "rejected") {
+          this.log.warn?.(`retry push rejected for ${run.runId}; the run stays on this machine`);
         }
       }
     } finally {
@@ -525,10 +532,11 @@ export class SecurityManager {
   /**
    * Push a run from the local store. The original SecurityScanResult is gone,
    * so the run and its findings are rebuilt from the cache. A GraphQL error
-   * (for example the service refusing the vibe) leaves the run unpushed.
+   * (for example the service refusing the vibe) leaves the run unpushed and
+   * answers "rejected"; a failed request throws.
    */
-  private async pushStoredRun(run: ScanRunRecord): Promise<void> {
-    if (!this.host?.workspaceQuery) return;
+  private async pushStoredRun(run: ScanRunRecord): Promise<"pushed" | "rejected"> {
+    if (!this.host?.workspaceQuery) return "rejected";
     const res = await this.host.workspaceQuery(PUSH_RUN_MUTATION, {
       input: {
         runId: run.runId,
@@ -571,9 +579,13 @@ export class SecurityManager {
       },
     });
     if (res.errors && res.errors.length > 0) {
-      throw new Error(res.errors.map((e) => e.message).join("; "));
+      this.log.warn?.(`push of ${run.runId} answered errors`, {
+        error: res.errors.map((e) => e.message).join("; "),
+      });
+      return "rejected";
     }
     this.store.updateRunStatus(run.runId, run.status, { pushed: true });
+    return "pushed";
   }
 
   private async createWorkdir(runId: string): Promise<string> {
