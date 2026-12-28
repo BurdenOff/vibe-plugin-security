@@ -39,6 +39,17 @@ import {
 
 const LOG_SOURCE = "security-manager";
 
+/**
+ * How often runs whose push failed are pushed again. A push fails while the
+ * service is unreachable or refuses the agent (for example before the agent's
+ * permission to record scans was granted, BOFF-36441); the next pass after it
+ * recovers delivers the run without a restart of the agent.
+ */
+export const UNPUSHED_RETRY_INTERVAL_MS = 5 * 60 * 1000;
+
+/** Runs that are still going are pushed when they finish, never by a retry pass. */
+const ACTIVE_STATUSES: ReadonlySet<string> = new Set(["queued", "running"]);
+
 const PUSH_RUN_MUTATION = `
   mutation PushSecurityScanRun($input: PushSecurityScanRunInput!) {
     pushSecurityScanRun(input: $input) {
@@ -76,6 +87,8 @@ export class SecurityManager {
   private host?: HostServices;
   private log = new BoundLogger(undefined, LOG_SOURCE);
   private dataDir?: string;
+  private retryTimer?: ReturnType<typeof setInterval>;
+  private retrying = false;
 
   async init(host: HostServices): Promise<void> {
     this.host = host;
@@ -83,10 +96,18 @@ export class SecurityManager {
     this.dataDir = host.getDataDir?.() ?? path.join(homedir(), ".boff/vibecontrols");
     await this.store.init(host.storage);
     this.dispatcher.init(host);
-    void this.retryUnpushed();
+    // At start every unpushed run is pushed, also one a crash left running.
+    void this.retryUnpushed({ includeActive: true });
+    this.retryTimer = setInterval(() => {
+      void this.retryUnpushed();
+    }, UNPUSHED_RETRY_INTERVAL_MS);
+    // Never keep the agent process alive for the retry alone.
+    this.retryTimer.unref?.();
   }
 
   async stop(): Promise<void> {
+    if (this.retryTimer) clearInterval(this.retryTimer);
+    this.retryTimer = undefined;
     await this.store.flush();
     this.store.close();
   }
@@ -255,9 +276,12 @@ export class SecurityManager {
     });
 
     void this.pushRunToBackend(runId, result, summary, conclusion).catch((err) => {
-      this.log.warn?.(`pushRunToBackend ${runId} failed; will retry on reconnect`, {
-        error: String(err),
-      });
+      this.log.warn?.(
+        `pushRunToBackend ${runId} failed; it is pushed again within ${UNPUSHED_RETRY_INTERVAL_MS / 60_000} minutes`,
+        {
+          error: String(err),
+        },
+      );
     });
   }
 
@@ -472,60 +496,84 @@ export class SecurityManager {
     }
   }
 
-  private async retryUnpushed(): Promise<void> {
-    const unpushed = this.store.listUnpushedRuns();
-    for (const run of unpushed) {
-      this.log.info?.(`retrying push for unpushed run ${run.runId}`);
-      // We don't have the original SecurityScanResult anymore; reconstruct
-      // a minimal one from the cache so backend stays consistent.
-      try {
-        if (!this.host?.workspaceQuery) return;
-        await this.host.workspaceQuery(PUSH_RUN_MUTATION, {
-          input: {
-            runId: run.runId,
-            vibeId: run.vibeId,
-            repoUrl: run.repoUrl,
-            commit: run.commit,
-            stage: GQL_STAGES[run.stage],
-            providerName: run.providerName,
-            status: run.status.toUpperCase(),
-            conclusion: run.conclusion?.toUpperCase(),
-            startedAt: run.startedAt ? new Date(run.startedAt).toISOString() : null,
-            finishedAt: run.finishedAt ? new Date(run.finishedAt).toISOString() : null,
-            durationMs: run.durationMs ?? null,
-            summary: run.summary,
-            policyLevel: run.policyLevel.toUpperCase(),
-            errorReason: run.errorReason,
-            findings: this.store
-              .listFindings({ vibeId: run.vibeId })
-              .filter((f) => f.scanRunId === run.runId)
-              .map((f) => ({
-                fingerprint: f.fingerprint,
-                ruleId: f.ruleId,
-                title: f.title,
-                description: f.description,
-                severity: f.severity.toUpperCase(),
-                category: f.category.toUpperCase(),
-                cwe: f.cwe ?? [],
-                cve: f.cve,
-                file: f.file,
-                line: f.line,
-                col: f.column,
-                packageName: f.packageName,
-                packageVersion: f.packageVersion,
-                fixedVersion: f.fixedVersion,
-                remediation: f.remediation,
-                redactedSample: f.redactedSample,
-                rawProviderRef: f.rawProviderRef,
-              })),
-            evidenceRefs: [],
-          },
-        });
-        this.store.updateRunStatus(run.runId, run.status, { pushed: true });
-      } catch (err) {
-        this.log.warn?.(`retry push failed for ${run.runId}`, { error: String(err) });
+  /**
+   * Push every finished run whose push failed. One pass at a time; a pass
+   * stops at the first failure, since the cause (service down, permission
+   * missing) is almost always shared, and the next pass tries again.
+   */
+  private async retryUnpushed(options: { includeActive?: boolean } = {}): Promise<void> {
+    if (this.retrying || !this.host?.workspaceQuery) return;
+    this.retrying = true;
+    try {
+      const unpushed = this.store
+        .listUnpushedRuns()
+        .filter((run) => options.includeActive === true || !ACTIVE_STATUSES.has(run.status));
+      for (const run of unpushed) {
+        this.log.info?.(`retrying push for unpushed run ${run.runId}`);
+        try {
+          await this.pushStoredRun(run);
+        } catch (err) {
+          this.log.warn?.(`retry push failed for ${run.runId}`, { error: String(err) });
+          return;
+        }
       }
+    } finally {
+      this.retrying = false;
     }
+  }
+
+  /**
+   * Push a run from the local store. The original SecurityScanResult is gone,
+   * so the run and its findings are rebuilt from the cache. A GraphQL error
+   * (for example the service refusing the vibe) leaves the run unpushed.
+   */
+  private async pushStoredRun(run: ScanRunRecord): Promise<void> {
+    if (!this.host?.workspaceQuery) return;
+    const res = await this.host.workspaceQuery(PUSH_RUN_MUTATION, {
+      input: {
+        runId: run.runId,
+        vibeId: run.vibeId,
+        repoUrl: run.repoUrl,
+        commit: run.commit,
+        stage: GQL_STAGES[run.stage],
+        providerName: run.providerName,
+        status: run.status.toUpperCase(),
+        conclusion: run.conclusion?.toUpperCase(),
+        startedAt: run.startedAt ? new Date(run.startedAt).toISOString() : null,
+        finishedAt: run.finishedAt ? new Date(run.finishedAt).toISOString() : null,
+        durationMs: run.durationMs ?? null,
+        summary: run.summary,
+        policyLevel: run.policyLevel.toUpperCase(),
+        errorReason: run.errorReason,
+        findings: this.store
+          .listFindings({ vibeId: run.vibeId })
+          .filter((f) => f.scanRunId === run.runId)
+          .map((f) => ({
+            fingerprint: f.fingerprint,
+            ruleId: f.ruleId,
+            title: f.title,
+            description: f.description,
+            severity: f.severity.toUpperCase(),
+            category: f.category.toUpperCase(),
+            cwe: f.cwe ?? [],
+            cve: f.cve,
+            file: f.file,
+            line: f.line,
+            col: f.column,
+            packageName: f.packageName,
+            packageVersion: f.packageVersion,
+            fixedVersion: f.fixedVersion,
+            remediation: f.remediation,
+            redactedSample: f.redactedSample,
+            rawProviderRef: f.rawProviderRef,
+          })),
+        evidenceRefs: [],
+      },
+    });
+    if (res.errors && res.errors.length > 0) {
+      throw new Error(res.errors.map((e) => e.message).join("; "));
+    }
+    this.store.updateRunStatus(run.runId, run.status, { pushed: true });
   }
 
   private async createWorkdir(runId: string): Promise<string> {
