@@ -133,3 +133,104 @@ describe("BOFF-23508: pushSecurityScanRun finding col field mapping", () => {
     expect("column" in (retryInput.findings[0] ?? {})).toBe(false);
   });
 });
+
+describe("BOFF-36441: runs whose push failed are pushed again", () => {
+  function run(runId: string, status: string) {
+    return {
+      runId,
+      vibeId: "vibe-1",
+      workspaceId: "ws-1",
+      repoUrl: "https://github.com/org/repo",
+      commit: "abc1234",
+      stage: "developer.local" as SecurityStage,
+      providerName: "gitleaks",
+      status: status as "succeeded",
+      conclusion: "warn" as const,
+      summary: { critical: 0, high: 0, medium: 1, low: 0, info: 0 },
+      policyLevel: "warn" as const,
+      pushed: false,
+    };
+  }
+
+  async function setup(answer: (runId: string) => "ok" | "graphql-error" | "throw") {
+    const calls: string[] = [];
+    const manager = new SecurityManager();
+    const host: HostServices = {
+      storage: createInMemoryStorage(),
+      workspaceQuery: async <T = unknown>(_query: string, variables?: Record<string, unknown>) => {
+        const runId = String((variables?.input as { runId?: string } | undefined)?.runId);
+        calls.push(runId);
+        const outcome = answer(runId);
+        if (outcome === "throw") throw new Error("You don't have permission to do that. (403)");
+        if (outcome === "graphql-error")
+          return { errors: [{ message: "not attached" }] } as { data?: T };
+        return { data: { pushSecurityScanRun: { id: runId } } as T };
+      },
+    };
+    await manager.init(host);
+    const internal = manager as unknown as {
+      retryUnpushed: (options?: { includeActive?: boolean }) => Promise<void>;
+      retryTimer?: unknown;
+    };
+    return { manager, internal, calls };
+  }
+
+  it("pushes finished runs, skips running ones, and keeps a refused run for the next pass", async () => {
+    let refuse = true;
+    const { manager, internal, calls } = await setup(() => (refuse ? "throw" : "ok"));
+    await manager.store.flush();
+    calls.length = 0;
+    manager.store.insertRun(run("run-done", "succeeded"));
+    manager.store.insertRun(run("run-busy", "running"));
+
+    await internal.retryUnpushed();
+    expect(calls).toEqual(["run-done"]);
+    expect(
+      manager.store
+        .listUnpushedRuns()
+        .map((r) => r.runId)
+        .sort(),
+    ).toEqual(["run-busy", "run-done"]);
+
+    refuse = false;
+    await internal.retryUnpushed();
+    expect(calls).toEqual(["run-done", "run-done"]);
+    expect(manager.store.listUnpushedRuns().map((r) => r.runId)).toEqual(["run-busy"]);
+    await manager.stop();
+  });
+
+  it("stops a pass at the first failed request", async () => {
+    const { manager, internal, calls } = await setup(() => "throw");
+    calls.length = 0;
+    manager.store.insertRun(run("run-a", "succeeded"));
+    manager.store.insertRun(run("run-b", "failed"));
+    await internal.retryUnpushed();
+    expect(calls).toHaveLength(1);
+    expect(manager.store.listUnpushedRuns()).toHaveLength(2);
+    await manager.stop();
+  });
+
+  it("keeps a run the service rejects unpushed and goes on with the next one", async () => {
+    const { manager, internal, calls } = await setup((runId) =>
+      runId === "run-a" ? "graphql-error" : "ok",
+    );
+    calls.length = 0;
+    manager.store.insertRun(run("run-a", "succeeded"));
+    manager.store.insertRun(run("run-b", "failed"));
+    await internal.retryUnpushed();
+    expect(calls).toEqual(["run-a", "run-b"]);
+    expect(manager.store.listUnpushedRuns().map((r) => r.runId)).toEqual(["run-a"]);
+    await manager.stop();
+  });
+
+  it("pushes a run a crash left running at start, and clears the timer on stop", async () => {
+    const { manager, internal, calls } = await setup(() => "ok");
+    calls.length = 0;
+    manager.store.insertRun(run("run-stale", "running"));
+    await internal.retryUnpushed({ includeActive: true });
+    expect(calls).toEqual(["run-stale"]);
+    expect(internal.retryTimer).toBeDefined();
+    await manager.stop();
+    expect(internal.retryTimer).toBeUndefined();
+  });
+});
