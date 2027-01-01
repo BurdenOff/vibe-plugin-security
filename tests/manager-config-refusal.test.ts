@@ -66,13 +66,14 @@ describe("BOFF-37046: a refused vibe config read is reported", () => {
     await manager.stop();
   });
 
-  it("does not use partial data that came with errors", async () => {
+  it("keeps a config that came back next to an error, so a strict policy is not lost", async () => {
     const { manager, warnings, fetchVibeConfig } = await managerWith(async <T>() => ({
-      data: { repositorySecurityConfig: { policyLevel: "advisory" } } as T,
-      errors: [{ message: "Quota exceeded." }],
+      data: { repositorySecurityConfig: { policyLevel: "strict" } } as T,
+      errors: [{ message: "configYamlEquivalent is not available." }],
     }));
-    expect(await fetchVibeConfig("vibe-1")).toBeUndefined();
+    expect(await fetchVibeConfig("vibe-1")).toEqual({ profile: undefined, policyLevel: "strict" });
     expect(warnings).toHaveLength(1);
+    expect(warnings[0]!.message).toContain("using the config it returned");
     await manager.stop();
   });
 
