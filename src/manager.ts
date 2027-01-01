@@ -377,6 +377,16 @@ export class SecurityManager {
           };
         };
       }>(GET_CONFIG_QUERY, { vibeId });
+      if (res.errors?.length) {
+        // The gateway sends most refusals with HTTP 200 and `errors`; without
+        // this check a refused read looked like "no workspace setting" and
+        // the scan ran with the defaults without a word (BOFF-37046).
+        this.log.warn?.(
+          `fetchVibeConfig(${vibeId}) was refused; the scan uses the default policy`,
+          { error: res.errors.map((e) => e.message).join("; ") },
+        );
+        return undefined;
+      }
       const cfg = res.data?.repositorySecurityConfig;
       if (!cfg) return undefined;
       return {
