@@ -36,6 +36,16 @@ import {
   type SecurityScanResult,
   type SecurityStage,
 } from "./types.js";
+import {
+  type ConfigAnswer,
+  type RawVibeConfig,
+  type ResolvedVibeConfig,
+  type VibeConfigField,
+  classifyThrown,
+  POLICY_UNREADABLE_MESSAGE,
+  redactForLog,
+  resolveVibeConfig,
+} from "./vibe-config.js";
 
 const LOG_SOURCE = "security-manager";
 
@@ -223,14 +233,23 @@ export class SecurityManager {
       provider: provider.name,
     });
 
+    const cfg = await this.fetchVibeConfig(req.vibeId);
+    // A field the request supplies needs no workspace value (BOFF-37124).
+    const missing = (cfg?.unresolved ?? []).filter((field) =>
+      field === "policyLevel" ? req.policyLevel === undefined : req.profile === undefined,
+    );
+    if (missing.length > 0) {
+      this.blockScan(runId, queuedAt, missing);
+      return;
+    }
+
     await provider.ensureToolInstalled();
 
-    const cfg = await this.fetchVibeConfig(req.vibeId);
     const enrichedConfig = this.enrichStageConfig(
       req.stage,
       req.vibeId,
       req.commit,
-      req.config ?? cfg?.stageConfig ?? {},
+      req.config ?? {},
     );
 
     const input: SecurityScanInput = {
@@ -257,6 +276,7 @@ export class SecurityManager {
 
     this.store.updateRunStatus(runId, result.status, {
       conclusion,
+      policyLevel: input.policyLevel,
       finishedAt,
       durationMs,
       summary,
@@ -358,48 +378,108 @@ export class SecurityManager {
     };
   }
 
-  private async fetchVibeConfig(vibeId: string): Promise<
-    | {
-        profile?: SecurityScanInput["profile"];
-        policyLevel?: ScanRunRecord["policyLevel"];
-        stageConfig?: Record<string, unknown>;
-      }
-    | undefined
-  > {
+  /**
+   * Read the vibe's security config and combine it with the last known one
+   * (BOFF-37124). A read that is refused or fails no longer falls back to
+   * the default policy: each field keeps its last known value, and a field
+   * with none is listed in `unresolved`, which blocks the scan unless the
+   * request supplied the value. Every fallback is logged with its reason.
+   * Answers `undefined` only when the host offers no `workspaceQuery`.
+   */
+  private async fetchVibeConfig(vibeId: string): Promise<ResolvedVibeConfig | undefined> {
     if (!this.host?.workspaceQuery) return undefined;
+    let answer: ConfigAnswer;
     try {
       const res = await this.host.workspaceQuery<{
-        repositorySecurityConfig?: {
-          policyLevel?: ScanRunRecord["policyLevel"];
-          configYamlEquivalent?: {
-            profile?: SecurityScanInput["profile"];
-            stages?: Record<string, { config?: Record<string, unknown> }>;
-          };
-        };
+        repositorySecurityConfig?: RawVibeConfig | null;
       }>(GET_CONFIG_QUERY, { vibeId });
-      const cfg = res.data?.repositorySecurityConfig;
-      if (res.errors?.length) {
-        // The gateway sends most refusals with HTTP 200 and `errors`; without
-        // this check a refused read looked like "no workspace setting" and
-        // the scan ran with the defaults without a word (BOFF-37046). A
-        // config that came back next to an error (for example on one
-        // nullable field) is still used, so a strict policy is never lost.
-        this.log.warn?.(
-          cfg
-            ? `fetchVibeConfig(${vibeId}) returned errors; using the config it returned`
-            : `fetchVibeConfig(${vibeId}) was refused; the scan uses the default policy`,
-          { error: res.errors.map((e) => e.message).join("; ") },
-        );
-      }
-      if (!cfg) return undefined;
-      return {
-        profile: cfg.configYamlEquivalent?.profile,
-        policyLevel: cfg.policyLevel,
+      answer = {
+        ok: true,
+        config: res.data?.repositorySecurityConfig,
+        errors: res.errors ?? [],
       };
     } catch (err) {
-      this.log.warn?.(`fetchVibeConfig(${vibeId}) failed`, { error: String(err) });
-      return undefined;
+      answer = { ok: false, failure: classifyThrown(err) };
     }
+
+    const known = await this.store.getKnownVibeConfig(vibeId);
+    const resolution = resolveVibeConfig(answer, known, Date.now());
+    if (resolution.remember) this.store.setKnownVibeConfig(vibeId, resolution.remember);
+    if (resolution.invalidPolicyLevel !== undefined) {
+      this.log.warn?.(
+        `fetchVibeConfig(${vibeId}) returned an unknown policy level; the scan uses "block"`,
+        { policyLevel: redactForLog(resolution.invalidPolicyLevel) },
+      );
+    }
+    if (resolution.fallback) {
+      const { failure, nullFields, lastKnownFields } = resolution.fallback;
+      const { unresolved } = resolution.resolved;
+      const outcome =
+        unresolved.length > 0
+          ? `no last known value for ${unresolved.join(", ")}, so the scan is blocked unless the request sets it`
+          : lastKnownFields.length > 0
+            ? `using the last known ${lastKnownFields.join(", ")}`
+            : "using the config it returned";
+      const what =
+        answer.ok && answer.config
+          ? `returned errors; null because of them: ${nullFields.join(", ") || "none"}`
+          : failure.kind === "refused"
+            ? "was refused"
+            : "failed";
+      this.log.warn?.(`fetchVibeConfig(${vibeId}) ${what}; ${outcome}`, {
+        reason: failure.kind,
+        ...(failure.httpStatus !== undefined ? { httpStatus: failure.httpStatus } : {}),
+        ...(failure.codes && failure.codes.length > 0 ? { codes: failure.codes } : {}),
+        error: failure.error,
+        nullFields,
+        lastKnownFields,
+        unresolved,
+      });
+    }
+    return resolution.resolved;
+  }
+
+  /**
+   * End a scan as blocked without running its provider: the workspace policy
+   * could not be read and none is known. The run fails with conclusion
+   * "fail", the plugin's block result, and is pushed like any other run.
+   */
+  private blockScan(runId: string, queuedAt: number, missing: VibeConfigField[]): void {
+    const finishedAt = Date.now();
+    const summary: ScanRunRecord["summary"] = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+    const result: SecurityScanResult = {
+      runId,
+      status: "failed",
+      findings: [],
+      evidence: [],
+      durationMs: finishedAt - queuedAt,
+      summary,
+      errorReason: POLICY_UNREADABLE_MESSAGE,
+    };
+    this.store.updateRunStatus(runId, "failed", {
+      conclusion: "fail",
+      finishedAt,
+      durationMs: finishedAt - queuedAt,
+      summary,
+      errorReason: POLICY_UNREADABLE_MESSAGE,
+      policyLevel: "block",
+    });
+    this.log.warn?.(`scan ${runId} blocked: the workspace security policy could not be read`, {
+      missing,
+    });
+    this.host?.broadcast?.("security.scan.completed", {
+      runId,
+      status: "failed",
+      conclusion: "fail",
+      summary,
+      errorReason: POLICY_UNREADABLE_MESSAGE,
+    });
+    void this.pushRunToBackend(runId, result, summary, "fail").catch((err) => {
+      this.log.warn?.(
+        `pushRunToBackend ${runId} failed; it is pushed again within ${UNPUSHED_RETRY_INTERVAL_MS / 60_000} minutes`,
+        { error: String(err) },
+      );
+    });
   }
 
   private async pushRunToBackend(
