@@ -15,6 +15,7 @@ import type { StorageProvider } from "@vibecontrols/plugin-sdk/contract";
 
 import { redactSecret } from "./fingerprint.js";
 import type { EvidenceRecord, FindingRecord, ScanRunRecord, SecurityScanStatus } from "./types.js";
+import type { KnownVibeConfig } from "./vibe-config.js";
 
 const STORAGE_NAMESPACE = "security";
 const RUNS_INDEX_KEY = "runs:index";
@@ -23,6 +24,7 @@ const EVIDENCE_INDEX_KEY = "evidence:index";
 const RUN_PREFIX = "run:";
 const FINDING_PREFIX = "finding:";
 const EVIDENCE_PREFIX = "evidence:";
+const VIBE_CONFIG_PREFIX = "vibeconfig:";
 
 const REDACTED_MARKER_RE = /^.{0,4}…[0-9a-f]{12}….{0,4}$/;
 const SENSITIVE_REF_KEYS = new Set([
@@ -109,6 +111,7 @@ export class AgentSecurityStore {
   private runs = new Map<string, ScanRunRecord>();
   private findings = new Map<string, FindingRecord>();
   private evidence = new Map<string, EvidenceRecord>();
+  private vibeConfigs = new Map<string, KnownVibeConfig>();
   private pendingWrite: Promise<void> = Promise.resolve();
 
   async init(storage?: StorageProvider): Promise<void> {
@@ -116,6 +119,7 @@ export class AgentSecurityStore {
     this.runs.clear();
     this.findings.clear();
     this.evidence.clear();
+    this.vibeConfigs.clear();
     this.pendingWrite = Promise.resolve();
     this.initialized = true;
 
@@ -133,6 +137,7 @@ export class AgentSecurityStore {
     this.runs.clear();
     this.findings.clear();
     this.evidence.clear();
+    this.vibeConfigs.clear();
     this.initialized = false;
   }
 
@@ -170,6 +175,7 @@ export class AgentSecurityStore {
       ...(extra.durationMs !== undefined ? { durationMs: extra.durationMs } : {}),
       ...(extra.summary !== undefined ? { summary: { ...extra.summary } } : {}),
       ...(extra.errorReason !== undefined ? { errorReason: extra.errorReason } : {}),
+      ...(extra.policyLevel !== undefined ? { policyLevel: extra.policyLevel } : {}),
       ...(extra.pushed !== undefined ? { pushed: extra.pushed } : {}),
     };
     this.runs.set(runId, updated);
@@ -243,6 +249,45 @@ export class AgentSecurityStore {
     this.requireInitialized();
     const e = this.evidence.get(evidenceId);
     return e ? { ...e } : undefined;
+  }
+
+  // ── Last known vibe config (BOFF-37124) ─────────────────────────────
+
+  /**
+   * The last known security config of a vibe, from memory or, after a
+   * restart of the agent, from the host's encrypted storage. A storage
+   * error answers "not known".
+   */
+  async getKnownVibeConfig(vibeId: string): Promise<KnownVibeConfig | undefined> {
+    this.requireInitialized();
+    const cached = this.vibeConfigs.get(vibeId);
+    if (cached) return { ...cached };
+    if (!this.storage) return undefined;
+    try {
+      const stored = await this.storage.get<KnownVibeConfig>(
+        STORAGE_NAMESPACE,
+        `${VIBE_CONFIG_PREFIX}${vibeId}`,
+      );
+      // A read of the same vibe may have remembered a newer config while
+      // storage was being read; that one wins over the stored copy.
+      const newer = this.vibeConfigs.get(vibeId);
+      if (newer) return { ...newer };
+      if (!stored) return undefined;
+      this.vibeConfigs.set(vibeId, stored);
+      return { ...stored };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Remember the config of a vibe in memory and in the host's encrypted storage. */
+  setKnownVibeConfig(vibeId: string, config: KnownVibeConfig): void {
+    this.requireInitialized();
+    const copy: KnownVibeConfig = { ...config };
+    this.vibeConfigs.set(vibeId, copy);
+    this.enqueuePersist(async (storage) => {
+      await storage.set(STORAGE_NAMESPACE, `${VIBE_CONFIG_PREFIX}${vibeId}`, copy);
+    });
   }
 
   // ── Helpers ──────────────────────────────────────────────────────────
