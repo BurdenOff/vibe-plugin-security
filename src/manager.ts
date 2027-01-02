@@ -378,6 +378,19 @@ export class SecurityManager {
         };
       }>(GET_CONFIG_QUERY, { vibeId });
       const cfg = res.data?.repositorySecurityConfig;
+      if (res.errors?.length) {
+        // The gateway sends most refusals with HTTP 200 and `errors`; without
+        // this check a refused read looked like "no workspace setting" and
+        // the scan ran with the defaults without a word (BOFF-37046). A
+        // config that came back next to an error (for example on one
+        // nullable field) is still used, so a strict policy is never lost.
+        this.log.warn?.(
+          cfg
+            ? `fetchVibeConfig(${vibeId}) returned errors; using the config it returned`
+            : `fetchVibeConfig(${vibeId}) was refused; the scan uses the default policy`,
+          { error: res.errors.map((e) => e.message).join("; ") },
+        );
+      }
       if (!cfg) return undefined;
       return {
         profile: cfg.configYamlEquivalent?.profile,
