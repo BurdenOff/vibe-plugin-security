@@ -268,6 +268,10 @@ export class AgentSecurityStore {
         STORAGE_NAMESPACE,
         `${VIBE_CONFIG_PREFIX}${vibeId}`,
       );
+      // A read of the same vibe may have remembered a newer config while
+      // storage was being read; that one wins over the stored copy.
+      const newer = this.vibeConfigs.get(vibeId);
+      if (newer) return { ...newer };
       if (!stored) return undefined;
       this.vibeConfigs.set(vibeId, stored);
       return { ...stored };

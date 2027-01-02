@@ -461,3 +461,33 @@ describe("BOFF-37124: storage and push failures around the last known policy", (
     await manager.stop();
   });
 });
+
+describe("BOFF-37124: concurrent reads after a restart", () => {
+  it("does not let a slow stored copy replace a config remembered meanwhile", async () => {
+    const shared = storage();
+    const first = await managerWith([success("WARN")], shared);
+    await first.fetchVibeConfig("vibe-1");
+    await first.manager.stop();
+
+    // After the restart the stored (older) copy is slow to read.
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const slow: Storage = {
+      ...shared,
+      async get<T>(ns: string, key: string): Promise<T | null> {
+        const value = await shared.get<T>(ns, key);
+        if (key.startsWith("vibeconfig:")) await gate;
+        return value;
+      },
+    };
+    const second = await managerWith([success("BLOCK")], slow);
+    const pending = second.manager.store.getKnownVibeConfig("vibe-1");
+    second.manager.store.setKnownVibeConfig("vibe-1", { policyLevel: "block", readAt: 2 });
+    release();
+    expect((await pending)?.policyLevel).toBe("block");
+    expect((await second.manager.store.getKnownVibeConfig("vibe-1"))?.policyLevel).toBe("block");
+    await second.manager.stop();
+  });
+});
